@@ -3,7 +3,6 @@ const http = require('http');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const nodemailer = require('nodemailer');
 const { Server } = require('socket.io');
 require('dotenv').config();
 
@@ -20,7 +19,6 @@ const DB = {
   posts: [],
   messages: {},
   gradePasswords: {},
-  otps: {},
   teacherPassword: process.env.TEACHER_PASSWORD || 'YTSCHOOL_TEACHER_2024',
   ownerPassword: process.env.OWNER_PASSWORD || 'YTSCHOOL_OWNER_2024'
 };
@@ -29,15 +27,6 @@ const DB = {
 for (let i = 1; i <= 12; i++) DB.gradePasswords[i] = 'YT' + (1000 + i);
 
 const JWT_SECRET = process.env.JWT_SECRET || 'yt-school-secret-2024';
-
-// ========== MAIL SETUP ==========
-const mailer = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.EMAIL_USER || '',
-    pass: process.env.EMAIL_PASS || ''
-  }
-});
 
 // ========== MIDDLEWARE ==========
 function auth(req, res, next) {
@@ -59,79 +48,47 @@ function publicUser(u) {
   return { uid: u.uid, name: u.name, email: u.email, phone: u.phone, role: u.role, bio: u.bio, isOwner: u.isOwner };
 }
 
-// ========== AUTH ==========
-app.post('/api/send-otp', async (req, res) => {
-  const { type, contact, name, password, role, teacherPass, action } = req.body;
+// ========== AUTH (OTP REMOVED) ==========
+app.post('/api/register', async (req, res) => {
+  const { name, email, phone, password, role, teacherPass } = req.body;
+  const contact = (email || phone || '').toLowerCase();
   
-  if (action === 'signup') {
-    const key = contact.toLowerCase();
-    if (DB.users[key]) return res.status(400).json({ error: 'Already registered' });
-    if (password && password.length < 6) return res.status(400).json({ error: 'Password too short' });
-    
-    // Teacher password check
-    if (role === 'teacher') {
-      if (teacherPass !== DB.teacherPassword) {
-        return res.status(400).json({ error: 'Wrong Teacher Password' });
-      }
+  if (!contact || !name || !password) return res.status(400).json({ error: 'Missing fields' });
+  if (password.length < 6) return res.status(400).json({ error: 'Password 6+ chars' });
+  if (DB.users[contact]) return res.status(400).json({ error: 'Already registered' });
+
+  // Teacher password check
+  if (role === 'teacher') {
+    if (teacherPass !== DB.teacherPassword) {
+      return res.status(400).json({ error: 'Wrong Teacher Password' });
     }
-  } else {
-    const user = DB.users[contact.toLowerCase()];
-    if (!user) return res.status(400).json({ error: 'Not found' });
-    const ok = await bcrypt.compare(password, user.password);
-    if (!ok) return res.status(400).json({ error: 'Wrong password' });
   }
 
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
-  DB.otps[contact] = { code, expires: Date.now() + 5 * 60 * 1000, data: { name, password, role, action, type } };
+  const hash = await bcrypt.hash(password, 10);
+  const uid = 'u' + Date.now();
+  const isFirst = Object.keys(DB.users).length === 0;
 
-  try {
-    if (type === 'email' && process.env.EMAIL_USER) {
-      await mailer.sendMail({
-        from: `"YT School Family" <${process.env.EMAIL_USER}>`,
-        to: contact,
-        subject: 'Your YT School Family OTP Code',
-        html: `<div style="font-family:Arial;padding:20px;background:#f5f5f5;">
-          <div style="max-width:400px;margin:auto;background:#fff;padding:30px;border-radius:10px;">
-            <h2 style="color:#1877F2;">YT SCHOOL FAMILY</h2>
-            <p>Your verification code:</p>
-            <h1 style="color:#333;font-size:42px;letter-spacing:8px;background:#f0f0f0;padding:20px;border-radius:8px;text-align:center;">${code}</h1>
-            <p style="color:#888;font-size:12px;">Expires in 5 minutes.</p>
-          </div>
-        </div>`
-      });
-    }
-    res.json({ success: true, demoCode: !process.env.EMAIL_USER ? code : undefined });
-  } catch (e) {
-    res.status(500).json({ error: 'Failed to send: ' + e.message });
-  }
+  const user = {
+    uid, name, email: email || '', phone: phone || '',
+    password: hash, role, bio: '', isOwner: isFirst, createdAt: Date.now()
+  };
+  DB.users[contact] = user;
+  
+  const token = jwt.sign({ uid, key: contact }, JWT_SECRET);
+  res.json({ token, user: publicUser(user) });
 });
 
-app.post('/api/verify-otp', async (req, res) => {
-  const { contact, code } = req.body;
-  const rec = DB.otps[contact];
-  if (!rec || rec.code !== code || Date.now() > rec.expires)
-    return res.status(400).json({ error: 'Invalid or expired code' });
-
-  const { name, password, role, action, type } = rec.data;
-  delete DB.otps[contact];
-
-  if (action === 'signup') {
-    const hash = await bcrypt.hash(password, 10);
-    const uid = 'u' + Date.now();
-    const isFirst = Object.keys(DB.users).length === 0;
-    const user = {
-      uid, name, email: type === 'email' ? contact : '',
-      phone: type === 'phone' ? contact : '',
-      password: hash, role, bio: '', isOwner: isFirst, createdAt: Date.now()
-    };
-    DB.users[contact.toLowerCase()] = user;
-    const token = jwt.sign({ uid, key: contact.toLowerCase() }, JWT_SECRET);
-    return res.json({ token, user: publicUser(user) });
-  } else {
-    const user = DB.users[contact.toLowerCase()];
-    const token = jwt.sign({ uid: user.uid, key: contact.toLowerCase() }, JWT_SECRET);
-    res.json({ token, user: publicUser(user) });
-  }
+app.post('/api/login', async (req, res) => {
+  const { contact, password } = req.body;
+  const key = (contact || '').toLowerCase();
+  const user = DB.users[key];
+  
+  if (!user) return res.status(400).json({ error: 'Not found' });
+  const ok = await bcrypt.compare(password, user.password);
+  if (!ok) return res.status(400).json({ error: 'Wrong password' });
+  
+  const token = jwt.sign({ uid: user.uid, key }, JWT_SECRET);
+  res.json({ token, user: publicUser(user) });
 });
 
 app.get('/api/me', auth, (req, res) => res.json(publicUser(DB.users[req.user.key])));
@@ -154,7 +111,7 @@ app.post('/api/posts', auth, (req, res) => {
     id: 'p' + Date.now(),
     uid: u.uid, authorName: u.name, authorRole: u.role, authorIsOwner: u.isOwner,
     text: req.body.text || '',
-    image: req.body.image || '', // base64 image
+    image: req.body.image || '',
     likes: [], comments: [], createdAt: Date.now()
   };
   DB.posts.push(post);
@@ -209,16 +166,7 @@ app.post('/api/verify-grade', auth, (req, res) => {
   else res.status(400).json({ valid: false });
 });
 
-// Owner only: change teacher password
-app.post('/api/admin/teacher-password', auth, (req, res) => {
-  const u = DB.users[req.user.key];
-  if (!u.isOwner) return res.status(403).json({ error: 'Owner only' });
-  if (req.body.ownerPassword !== DB.ownerPassword) return res.status(400).json({ error: 'Wrong owner password' });
-  DB.teacherPassword = req.body.newTeacherPassword;
-  res.json({ success: true });
-});
-
-// ========== CHAT (Base64 media — no file storage needed) ==========
+// ========== CHAT ==========
 app.get('/api/chat/:grade', auth, (req, res) => {
   const g = req.params.grade;
   res.json((DB.messages['grade_' + g] || []).slice(-100));
@@ -231,7 +179,7 @@ app.post('/api/chat/:grade', auth, (req, res) => {
     id: 'm' + Date.now(),
     uid: u.uid, authorName: u.name,
     text: req.body.text || '',
-    mediaData: req.body.mediaData || '', // base64
+    mediaData: req.body.mediaData || '',
     mediaType: req.body.mediaType || 'text',
     fileName: req.body.fileName || '',
     fileSize: req.body.fileSize || 0,
@@ -239,7 +187,6 @@ app.post('/api/chat/:grade', auth, (req, res) => {
   };
   if (!DB.messages['grade_' + g]) DB.messages['grade_' + g] = [];
   DB.messages['grade_' + g].push(msg);
-  // Limit 500 messages per grade to avoid memory
   if (DB.messages['grade_' + g].length > 500) DB.messages['grade_' + g] = DB.messages['grade_' + g].slice(-500);
   io.to('grade_' + g).emit('new-message', { grade: g, msg });
   res.json(msg);
